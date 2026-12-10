@@ -11,6 +11,7 @@ import { requireRole } from "@/lib/auth";
 import { ROLE_LABELS, STAFF_ROLES } from "@/lib/roles";
 import { CLOSED_STATUSES, fileRoleLabel, RECOMMENDATION_LABELS } from "@/lib/submission-status";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { ForwardButton } from "./forward-dialog";
 import { CreateArticlePanel, ReviewersPanel, ShareReviewButton, StatusPanel } from "./workflow-panels";
 
 export const metadata: Metadata = { title: "Submission" };
@@ -58,13 +59,35 @@ async function Content({ params }: { params: Props["params"] }) {
     .filter((f) => f.kind === "revision" && f.author_response)
     .sort((a, b) => b.version - a.version);
   const unfinished = isUnfinished(s);
+  // Forwarding ticks the latest manuscript (Word and PDF of the newest version).
+  const manuscripts = s.files.filter((f) => f.kind !== "reviewer_annotated");
+  const latest = Math.max(0, ...manuscripts.map((f) => f.version));
 
   return (
     <>
       <AdminPageHeader
         title={s.title}
         crumbs={[{ href: "/admin/submissions", label: "Submissions" }, { label: "Manuscript" }]}
-        actions={<StatusBadge status={s.status} unfinished={unfinished} />}
+        actions={
+          <div className="flex items-center gap-3">
+            <StatusBadge status={s.status} unfinished={unfinished} />
+            <ForwardButton
+              submissionId={s.id}
+              files={[...s.files]
+                .sort((a, b) => a.created_at.localeCompare(b.created_at))
+                .map((f) => ({
+                  id: f.id,
+                  name: f.original_name,
+                  meta: fileRoleLabel({
+                    kind: f.kind,
+                    version: f.version,
+                    isPdf: f.mime_type === "application/pdf",
+                  }),
+                  preselected: f.kind !== "reviewer_annotated" && f.version === latest,
+                }))}
+            />
+          </div>
+        }
       />
       <div className="mt-6 grid gap-8 xl:grid-cols-[1fr_22rem]">
         <div className="min-w-0 space-y-8">

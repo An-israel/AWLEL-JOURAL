@@ -123,6 +123,53 @@ test("editor screens it and assigns a reviewer", async ({ page }) => {
   await expect(page.getByText(`Rita Reviewer ${run} has been invited to review.`)).toBeVisible();
 });
 
+test("editor forwards it by email to people outside the website", async ({ page }) => {
+  await signIn(page, editor.email, TEST_PASSWORD);
+  await page.goto(`/admin/submissions/${submissionId}`);
+  await page.getByRole("button", { name: "Forward" }).click();
+  const dialog = page.getByRole("dialog", { name: "Forward this submission" });
+  // The manuscript is ticked to go as an attachment.
+  await expect(dialog.getByRole("checkbox")).toBeChecked();
+
+  await dialog.getByLabel("Send to").fill("not-an-email");
+  await dialog.getByRole("button", { name: "Send" }).click();
+  await expect(dialog.getByText("One of the addresses isn't a valid email.")).toBeVisible();
+
+  await dialog.getByLabel("Send to").fill("head@dept.example, Secretary@Dept.example; head@dept.example");
+  await dialog.getByLabel("Message (optional)").fill("For the department's records.");
+  await dialog.getByRole("button", { name: "Send" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText("head@dept.example, secretary@dept.example").first()).toBeVisible();
+
+  const db = adminClient();
+  const { data: jobs } = await db
+    .from("jobs")
+    .select("payload")
+    .like("idempotency_key", `submission-forward:${submissionId}:%`);
+  expect(jobs).toHaveLength(1);
+  const payload = jobs![0].payload as {
+    to: string[];
+    text: string;
+    replyTo: string;
+    attachments: { filename: string; bucket: string; path: string }[];
+  };
+  expect(payload.to).toEqual(["head@dept.example", "secretary@dept.example"]);
+  expect(payload.replyTo).toBe(editor.email);
+  expect(payload.text).toContain(title);
+  expect(payload.text).toContain("For the department's records.");
+  expect(payload.attachments).toHaveLength(1);
+  expect(payload.attachments[0].bucket).toBe("submissions");
+  expect(payload.attachments[0].path.startsWith(`${submissionId}/`)).toBe(true);
+
+  // Kept on the history for the editors only.
+  const { data: events } = await db
+    .from("submission_events")
+    .select("visible_to_author")
+    .eq("submission_id", submissionId)
+    .like("message", "Forwarded by email to head@dept.example%");
+  expect(events).toEqual([{ visible_to_author: false }]);
+});
+
 test("reviewer sees a blinded manuscript and submits a review", async ({ page }) => {
   await signIn(page, reviewer.email, TEST_PASSWORD);
   await expect(page).toHaveURL(/\/admin\/reviews$/);

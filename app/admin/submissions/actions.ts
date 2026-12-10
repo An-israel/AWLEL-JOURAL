@@ -1,8 +1,9 @@
 "use server";
 
+import { randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { sanitizeRichText } from "@/lib/sanitize";
+import { richTextToPlain, sanitizeRichText } from "@/lib/sanitize";
 import { userWithRole } from "@/lib/auth";
 import { slugify } from "@/lib/admin/slug";
 import { fromDbError, forbiddenResult, invalid, type ActionResult } from "@/lib/admin/result";
@@ -13,6 +14,9 @@ import {
   notifyReviewNoLongerNeeded,
   notifyStatusChanged,
 } from "@/lib/server/notify";
+import { enqueueJob, runJobNow } from "@/lib/server/jobs";
+import { logger } from "@/lib/server/logger";
+import { emailConfigured } from "@/lib/server/email";
 import { canMoveTo, CLOSED_STATUSES, STATUS_LABELS, SUBMISSION_STATUSES } from "@/lib/submission-status";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
@@ -503,5 +507,132 @@ export async function createArticleFromSubmission(input: {
     ok: true,
     message: "Draft article created. Attach the final files, then publish.",
     data: { articleId: article.id },
+  };
+}
+
+const forwardSchema = z.object({
+  submissionId: z.uuid(),
+  emails: z
+    .array(z.email("One of the addresses isn't a valid email."))
+    .min(1, "Type at least one email address.")
+    .max(20, "Send to at most 20 people at a time."),
+  note: z.string().trim().max(5000).optional(),
+  fileIds: z.array(z.uuid()).max(20),
+});
+
+/** Resend accepts up to 40 MB per email; leave room for the message itself. */
+const FORWARD_MAX_BYTES = 35 * 1024 * 1024;
+
+/**
+ * Sends a copy of a submission to anyone by email (for example the
+ * department, before they have accounts): its details and the chosen files
+ * as attachments. Recorded as an internal note on the submission's history;
+ * the author is not told.
+ */
+export async function forwardSubmission(
+  input: z.input<typeof forwardSchema>,
+): Promise<ActionResult<{ sentTo: string[] }>> {
+  const actor = await userWithRole(STAFF);
+  if (!actor) return forbiddenResult;
+  const parsed = forwardSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Check the email addresses.",
+      fieldErrors: { emails: parsed.error.issues[0]?.message ?? "Check the email addresses." },
+    };
+  }
+  const p = parsed.data;
+  const emails = [...new Set(p.emails.map((e) => e.trim().toLowerCase()))];
+
+  const supabase = await createSupabaseServerClient();
+  const { data: s } = await supabase
+    .from("submissions")
+    .select(
+      `id, title, abstract, keywords, contact_email, contact_phone, created_at,
+       category:categories(name),
+       authors:submission_authors(full_name, affiliation, email, position, is_corresponding),
+       files:submission_files(id, path, original_name, size_bytes)`,
+    )
+    .eq("id", p.submissionId)
+    .maybeSingle();
+  if (!s) return { ok: false, message: "Submission not found." };
+
+  const chosen = s.files.filter((f) => p.fileIds.includes(f.id));
+  const total = chosen.reduce((n, f) => n + (f.size_bytes ?? 0), 0);
+  if (total > FORWARD_MAX_BYTES) {
+    return {
+      ok: false,
+      message:
+        "The chosen files are too large for one email (35 MB at most). Untick some and send them separately.",
+    };
+  }
+
+  const authors = [...s.authors]
+    .sort((a, b) => a.position - b.position)
+    .map(
+      (a) =>
+        `- ${a.full_name}${a.affiliation ? `, ${a.affiliation}` : ""}${a.email ? ` (${a.email})` : ""}${a.is_corresponding ? " [corresponding author]" : ""}`,
+    );
+  const sender = actor.fullName || actor.email;
+  const received = new Intl.DateTimeFormat("en-GB", { dateStyle: "long", timeZone: "Africa/Lagos" }).format(
+    new Date(s.created_at),
+  );
+  const text = [
+    p.note ? `${p.note}\n\n— ${sender}\n` : `${sender} has forwarded this submission to you.\n`,
+    `Title: ${s.title}`,
+    `Received: ${received}`,
+    s.category?.name ? `Category: ${s.category.name}` : "",
+    "",
+    "Authors:",
+    ...authors,
+    "",
+    `Contact email: ${s.contact_email ?? ""}`,
+    s.contact_phone ? `Contact phone: ${s.contact_phone}` : "",
+    s.keywords?.length ? `\nKeywords: ${s.keywords.join(", ")}` : "",
+    "",
+    "Abstract:",
+    richTextToPlain(s.abstract),
+    "",
+    chosen.length
+      ? `Attached: ${chosen.map((f) => f.original_name).join(", ")}`
+      : "No files are attached to this email.",
+  ]
+    .filter((line, i, all) => line !== "" || all[i - 1] !== "")
+    .join("\n");
+
+  const jobId = await enqueueJob(
+    "email.send",
+    {
+      to: emails,
+      subject: `Submission: ${s.title}`,
+      text,
+      replyTo: actor.email,
+      heading: "A submission has been forwarded to you",
+      attachments: chosen.map((f) => ({
+        filename: f.original_name,
+        bucket: "submissions" as const,
+        path: f.path,
+      })),
+    },
+    // Every forward is a new email, even to the same people.
+    `submission-forward:${s.id}:${randomUUID()}`,
+  );
+  if (!jobId) return { ok: false, message: "The email couldn't be queued. Try again." };
+  await runJobNow(jobId).catch((err: unknown) => logger.warn({ err, jobId }, "forward email deferred"));
+
+  // Internal history entry: the author never sees it.
+  await supabase.rpc("add_submission_note", {
+    p_submission_id: s.id,
+    p_message: `Forwarded by email to ${emails.join(", ")}${chosen.length ? ` with ${chosen.length} file${chosen.length === 1 ? "" : "s"}` : ""}.${p.note ? `\n\nNote: ${p.note}` : ""}`,
+    p_visible_to_author: false,
+  });
+  revalidatePath(`/admin/submissions/${s.id}`);
+  return {
+    ok: true,
+    message: emailConfigured()
+      ? `Sent to ${emails.join(", ")}.`
+      : `Saved. It will go to ${emails.join(", ")} as soon as the website's email is set up.`,
+    data: { sentTo: emails },
   };
 }

@@ -15,6 +15,31 @@ export interface EmailMessage {
   replyTo?: string;
   heading?: string;
   action?: EmailAction;
+  /**
+   * Files from private storage. Only where they are kept is queued; a
+   * short-lived signed link is made at send time and Resend fetches the
+   * file from it, so the queue never holds the file itself.
+   */
+  attachments?: EmailAttachment[];
+}
+
+export interface EmailAttachment {
+  filename: string;
+  bucket: "submissions";
+  path: string;
+}
+
+/** Signed links Resend downloads the attachments from; an hour is ample. */
+async function attachmentLinks(list: EmailAttachment[]): Promise<{ filename: string; path: string }[]> {
+  const storage = createSupabaseAdminClient().storage;
+  return Promise.all(
+    list.map(async (a) => {
+      const { data, error } = await storage.from(a.bucket).createSignedUrl(a.path, 3600);
+      // Retried by the queue: storage hiccups pass.
+      if (error || !data) throw new EmailError(`could not link attachment ${a.filename}`, true);
+      return { filename: a.filename, path: data.signedUrl };
+    }),
+  );
 }
 
 export class EmailError extends Error {
@@ -121,6 +146,7 @@ export async function sendEmail(
   }
 
   const html = message.html ?? renderEmailHtml(message, await emailBrand());
+  const attachments = message.attachments?.length ? await attachmentLinks(message.attachments) : undefined;
 
   // Provider outages open the circuit; bad requests (4xx) don't (item 10).
   return withCircuitBreaker(
@@ -142,6 +168,7 @@ export async function sendEmail(
             text: message.text,
             html,
             reply_to: message.replyTo,
+            attachments,
           }),
         },
       );

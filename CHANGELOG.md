@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The project follows
 
 ## [Unreleased]
 
+### Forward a submission by email
+
+- A **Forward** button on each submission in the admin: type one or more email addresses and an
+  optional message, tick the files to attach (the latest manuscript is ticked), and press Send. The
+  people listed get the title, authors, contact details, keywords and abstract, with the files
+  attached; replies go to the editor who sent it. The author isn't told, and the forward is kept on
+  the submission's history for the editors only.
+
 ### PDF only for readers
 
 - Word files are no longer offered on the site, the API or in metadata: readers can read and download
